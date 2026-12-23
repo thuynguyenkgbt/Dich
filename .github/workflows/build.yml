@@ -746,7 +746,18 @@ jobs:
                       toggleMenu(false)
                   }
 
+                  val btnStop = TextView(this)
+                  btnStop.text = "Tắt"
+                  btnStop.textSize = 16f
+                  btnStop.setTextColor(Color.WHITE)
+                  btnStop.setPadding(24, 12, 24, 12)
+                  btnStop.setOnClickListener {
+                      toggleMenu(false)
+                      stopSelf()
+                  }
+
                   m.addView(btnToggleBox)
+                  m.addView(btnStop)
                   m.visibility = View.GONE
                   menu = m
 
