@@ -1,0 +1,491 @@
+package com.dichpd
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Icon
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.LinearLayout
+import android.widget.TextView
+import com.google.mlkit.nl.languageid.LanguageIdentification
+import com.google.mlkit.nl.translate.TranslateLanguage
+import com.google.mlkit.nl.translate.Translation
+import com.google.mlkit.nl.translate.Translator
+import com.google.mlkit.nl.translate.TranslatorOptions
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
+import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+
+class CaptureService : Service() {
+    private val h = Handler(Looper.getMainLooper())
+    private var mp: MediaProjection? = null
+    private var vd: VirtualDisplay? = null
+    private var ir: ImageReader? = null
+    private var rec: TextRecognizer? = null
+    private var ov: LinearLayout? = null
+    private var pill: TextView? = null
+    private var pillBox: View? = null
+    private var menu: LinearLayout? = null
+    private var box: View? = null
+    private lateinit var wm: WindowManager
+    private val translators = HashMap<String, Translator>()
+    private var w = 0
+    private var hh = 0
+    private var dpi = 0
+    private var top = 78
+    private var hgt = 18
+    private var sz = 20
+    private var pos = 0
+    private var script = 0
+    private var tgt = "vi"
+    private var last = ""
+    private var lastSrc = ""
+    private var empty = 0
+    private var busy = false
+    private var running = false
+    private var paused = false
+    private var showBox = true
+    private var font = 0
+    private var color = 0
+    private var stroke = 1
+    private var bg = 1
+    private var alpha = 78
+    private var bgColor = 0
+    private var dual = 0
+
+    override fun onBind(i: Intent?): IBinder? = null
+
+    private fun fg() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(NotificationChannel("cap", "Dịch phụ đề", NotificationManager.IMPORTANCE_LOW))
+        val si = Intent(this, CaptureService::class.java)
+        si.action = "STOP"
+        val pi = PendingIntent.getService(this, 0, si, PendingIntent.FLAG_IMMUTABLE)
+        val act = Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_media_pause), "Dừng", pi).build()
+        val n = Notification.Builder(this, "cap")
+            .setContentTitle("Đang dịch phụ đề")
+            .setContentText("Bấm Dừng để tắt")
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .addAction(act)
+            .build()
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(1, n)
+        }
+    }
+
+    override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+        if (i == null || i.action == "STOP") {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        fg()
+        val code = i.getIntExtra("code", 0)
+        @Suppress("DEPRECATION")
+        val data = i.getParcelableExtra<Intent>("data")
+        if (data == null) { stopSelf(); return START_NOT_STICKY }
+        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val p = mpm.getMediaProjection(code, data)
+        mp = p
+        p.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() { stopSelf() }
+        }, h)
+        val sp = getSharedPreferences("d", 0)
+        top = sp.getInt("top", 78)
+        hgt = sp.getInt("hgt", 18)
+        sz = sp.getInt("sz", 20)
+        pos = sp.getInt("pos", 0)
+        script = sp.getInt("script", 0)
+        tgt = MainActivity.CODES[sp.getInt("tgt", 0)]
+        font = sp.getInt("font", 0)
+        color = sp.getInt("color", 0)
+        stroke = sp.getInt("stroke", 1)
+        bg = sp.getInt("bg", 1)
+        alpha = sp.getInt("alpha", 78)
+        bgColor = sp.getInt("bgcolor", 0)
+        dual = sp.getInt("dual", 0)
+        rec = when (script) {
+            1 -> TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+            2 -> TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
+            3 -> TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build())
+            else -> TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        }
+        wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        measure()
+        val reader = ImageReader.newInstance(w, hh, PixelFormat.RGBA_8888, 2)
+        ir = reader
+        vd = p.createVirtualDisplay("cap", w, hh, dpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.surface, null, null)
+        makeOverlay()
+        makeBox()
+        makePill()
+        makeMenu()
+        running = true
+        h.postDelayed(tick, 1000)
+        return START_NOT_STICKY
+    }
+
+    private fun measure() {
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay.getRealMetrics(dm)
+        w = dm.widthPixels
+        hh = dm.heightPixels
+        dpi = dm.densityDpi
+    }
+
+    private fun makeOverlay() {
+        val boxView = LinearLayout(this)
+        boxView.orientation = LinearLayout.VERTICAL
+        boxView.gravity = Gravity.CENTER
+        boxView.setPadding(24, 10, 24, 10)
+        boxView.visibility = View.GONE
+        ov = boxView
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        )
+        place(lp)
+        wm.addView(boxView, lp)
+    }
+
+    private fun makeBox() {
+        val v = View(this)
+        v.setBackgroundColor(0x33FFCC00)
+        v.visibility = if (showBox) View.VISIBLE else View.GONE
+        box = v
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            (hh * hgt / 100f).toInt(),
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        )
+        lp.gravity = Gravity.TOP or Gravity.START
+        lp.y = (hh * top / 100f).toInt()
+        wm.addView(v, lp)
+    }
+
+    private fun makePill() {
+        val t = TextView(this)
+        t.text = "文"
+        t.textSize = 18f
+        t.setTextColor(Color.WHITE)
+        t.gravity = Gravity.CENTER
+        t.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.parseColor("#CC1667D9"))
+        }
+        val lp = WindowManager.LayoutParams(
+            96, 96,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        )
+        lp.gravity = Gravity.TOP or Gravity.START
+        lp.x = w - 120
+        lp.y = 160
+
+        var lastX = 0
+        var lastY = 0
+        var downX = 0
+        var downY = 0
+        var moved = false
+        var longPressed = false
+        val longRunnable = Runnable {
+            longPressed = true
+            toggleMenu(true)
+        }
+        t.setOnTouchListener { v, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    lastX = lp.x
+                    lastY = lp.y
+                    downX = e.rawX.toInt()
+                    downY = e.rawY.toInt()
+                    moved = false
+                    longPressed = false
+                    h.postDelayed(longRunnable, 600)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = e.rawX.toInt() - downX
+                    val dy = e.rawY.toInt() - downY
+                    if (Math.abs(dx) > 16 || Math.abs(dy) > 16) moved = true
+                    lp.x = lastX + dx
+                    lp.y = lastY + dy
+                    wm.updateViewLayout(v, lp)
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    h.removeCallbacks(longRunnable)
+                    if (!moved && !longPressed) {
+                        paused = !paused
+                        if (paused) {
+                            show("")
+                            t.text = "▶"
+                        } else {
+                            t.text = "文"
+                        }
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+        pill = t
+        pillBox = t
+        wm.addView(t, lp)
+    }
+
+    private fun makeMenu() {
+        val m = LinearLayout(this)
+        m.orientation = LinearLayout.HORIZONTAL
+        m.setPadding(16, 8, 16, 8)
+        m.background = GradientDrawable().apply {
+            cornerRadius = 24f
+            setColor(Color.parseColor("#DD000000"))
+        }
+
+        val btnToggleBox = TextView(this)
+        btnToggleBox.text = "▭"
+        btnToggleBox.textSize = 20f
+        btnToggleBox.setTextColor(Color.WHITE)
+        btnToggleBox.setPadding(24, 12, 24, 12)
+        btnToggleBox.setOnClickListener {
+            showBox = !showBox
+            box?.visibility = if (showBox) View.VISIBLE else View.GONE
+            toggleMenu(false)
+        }
+
+        val btnStop = TextView(this)
+        btnStop.text = "Tắt"
+        btnStop.textSize = 16f
+        btnStop.setTextColor(Color.WHITE)
+        btnStop.setPadding(24, 12, 24, 12)
+        btnStop.setOnClickListener {
+            toggleMenu(false)
+            stopSelf()
+        }
+
+        m.addView(btnToggleBox)
+        m.addView(btnStop)
+        m.visibility = View.GONE
+        menu = m
+
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        )
+        lp.gravity = Gravity.TOP or Gravity.END
+        lp.x = 16
+        lp.y = 280
+        wm.addView(m, lp)
+    }
+
+    private fun toggleMenu(show: Boolean) {
+        val m = menu ?: return
+        m.visibility = if (show) View.VISIBLE else View.GONE
+    }
+
+    private fun place(lp: WindowManager.LayoutParams) {
+        val y0 = (hh * top / 100f).toInt()
+        if (pos == 0) {
+            lp.gravity = Gravity.BOTTOM
+            lp.y = hh - y0
+        } else {
+            lp.gravity = Gravity.TOP
+            lp.y = 40
+        }
+    }
+
+    private fun ensureSize() {
+        val ow = w
+        val oh = hh
+        measure()
+        if (ow == w && oh == hh) return
+        val reader = ImageReader.newInstance(w, hh, PixelFormat.RGBA_8888, 2)
+        vd?.resize(w, hh, dpi)
+        vd?.surface = reader.surface
+        ir?.close()
+        ir = reader
+        val t = ov ?: return
+        val lp = t.layoutParams as WindowManager.LayoutParams
+        place(lp)
+        wm.updateViewLayout(t, lp)
+        val b = box ?: return
+        val blp = b.layoutParams as WindowManager.LayoutParams
+        blp.y = (hh * top / 100f).toInt()
+        blp.height = (hh * hgt / 100f).toInt()
+        wm.updateViewLayout(b, blp)
+    }
+
+    private val tick = object : Runnable {
+        override fun run() {
+            if (!running) return
+            if (!paused) {
+                try { grab() } catch (e: Exception) { busy = false }
+            }
+            h.postDelayed(this, 900)
+        }
+    }
+
+    private fun grab() {
+        if (busy) return
+        ensureSize()
+        val img = ir?.acquireLatestImage() ?: return
+        val pl = img.planes[0]
+        val rs = pl.rowStride
+        val ps = pl.pixelStride
+        val bw = rs / ps
+        val full = Bitmap.createBitmap(bw, img.height, Bitmap.Config.ARGB_8888)
+        full.copyPixelsFromBuffer(pl.buffer)
+        img.close()
+        val y0 = (hh * top / 100f).toInt().coerceIn(0, hh - 4)
+        val hs = (hh * hgt / 100f).toInt().coerceIn(4, hh - y0)
+        val cw = Math.min(w, full.width)
+        val crop = Bitmap.createBitmap(full, 0, y0, cw, hs)
+        full.recycle()
+        busy = true
+        rec!!.process(InputImage.fromBitmap(crop, 0))
+            .addOnSuccessListener { r ->
+                crop.recycle()
+                onText(r.text.replace("\n", " ").trim())
+            }
+            .addOnFailureListener {
+                crop.recycle()
+                busy = false
+            }
+    }
+
+    private fun onText(t: String) {
+        if (t.length < 2) {
+            empty++
+            if (empty >= 3) { show(""); last = ""; lastSrc = "" }
+            busy = false
+            return
+        }
+        empty = 0
+        if (t == last) { busy = false; return }
+        last = t
+        lastSrc = t
+        val fixed = when (script) { 1 -> "zh"; 2 -> "ja"; 3 -> "ko"; else -> "" }
+        if (fixed.isNotEmpty()) doTr(t, fixed)
+        else LanguageIdentification.getClient().identifyLanguage(t)
+            .addOnSuccessListener { c -> doTr(t, if (c == "und") "en" else c) }
+            .addOnFailureListener { doTr(t, "en") }
+    }
+
+    private fun doTr(t: String, code: String) {
+        val src = TranslateLanguage.fromLanguageTag(code)
+        if (src == null) { busy = false; return }
+        if (src == tgt) { show(t); busy = false; return }
+        val key = src + ">" + tgt
+        val tr = translators.getOrPut(key) {
+            Translation.getClient(TranslatorOptions.Builder().setSourceLanguage(src).setTargetLanguage(tgt).build())
+        }
+        tr.downloadModelIfNeeded()
+            .addOnSuccessListener {
+                tr.translate(t)
+                    .addOnSuccessListener { o -> show(o); busy = false }
+                    .addOnFailureListener { busy = false }
+            }
+            .addOnFailureListener {
+                show("(Chưa tải được gói dịch, hãy bật mạng)")
+                busy = false
+            }
+    }
+
+    private fun show(s: String) {
+        val t = ov ?: return
+        t.removeAllViews()
+        if (s.isEmpty()) {
+            t.visibility = View.GONE
+            return
+        }
+        val colorValue = when (color) {
+            1 -> Color.YELLOW
+            2 -> Color.CYAN
+            else -> Color.WHITE
+        }
+        val bgColorValue = if (bgColor == 0) Color.BLACK else Color.GRAY
+        val bgAlpha = (alpha * 255 / 100).coerceIn(0, 255)
+        val bgColorWithAlpha = Color.argb(bgAlpha, Color.red(bgColorValue), Color.green(bgColorValue), Color.blue(bgColorValue))
+
+        if (dual == 0 && lastSrc.isNotEmpty()) {
+            val tvS = TextView(this)
+            tvS.text = lastSrc
+            tvS.textSize = (sz * 0.75f)
+            tvS.setTextColor(Color.parseColor("#DDDDDD"))
+            tvS.gravity = Gravity.CENTER
+            tvS.maxLines = 2
+            if (stroke == 0) tvS.setShadowLayer(6f, 0f, 0f, Color.BLACK)
+            t.addView(tvS)
+        }
+
+        val tv = TextView(this)
+        tv.text = s
+        tv.textSize = sz.toFloat()
+        tv.setTextColor(colorValue)
+        tv.gravity = Gravity.CENTER
+        tv.maxLines = 4
+        when (font) {
+            1 -> tv.setTypeface(Typeface.SANS_SERIF, Typeface.NORMAL)
+            2 -> tv.setTypeface(Typeface.SERIF, Typeface.NORMAL)
+            3 -> tv.setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            else -> tv.setTypeface(Typeface.DEFAULT, Typeface.NORMAL)
+        }
+        if (stroke == 0) tv.setShadowLayer(8f, 0f, 0f, Color.BLACK)
+        if (bg == 0) tv.setBackgroundColor(bgColorWithAlpha)
+        t.addView(tv)
+        t.visibility = View.VISIBLE
+    }
+
+    override fun onDestroy() {
+        running = false
+        h.removeCallbacksAndMessages(null)
+        try { ov?.let { wm.removeView(it) } } catch (e: Exception) {}
+        try { box?.let { wm.removeView(it) } } catch (e: Exception) {}
+        try { pill?.let { wm.removeView(it) } } catch (e: Exception) {}
+        try { menu?.let { wm.removeView(it) } } catch (e: Exception) {}
+        vd?.release()
+        ir?.close()
+        mp?.stop()
+        rec?.close()
+        for (t in translators.values) t.close()
+        super.onDestroy()
+    }
+}
